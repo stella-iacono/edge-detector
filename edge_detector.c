@@ -35,11 +35,7 @@ struct file_name_args {
 };
 
 
-/*The total_elapsed_time is the total time taken by all threads 
-to compute the edge detection of all input images .
-*/
-double total_elapsed_time = 0; 
-static pthread_mutex_t elapsed_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Errors are shared by the per-image and per-filter threads. */
 static int file_errors = 0;
 static pthread_mutex_t error_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -100,21 +96,15 @@ void *compute_laplacian_threadfn(void *params)
     return NULL;
 }
 
-/* Apply the Laplacian filter to an image using threads.
- Each thread shall do an equal share of the work, i.e. work=height/number of threads. If the size is not even, the last thread shall take the rest of the work.
- Compute the elapsed time and store it in *elapsedTime (Read about gettimeofday).
- Return: result (filtered image)
- */
-PPMPixel *apply_filters(PPMPixel *image, unsigned long w, unsigned long h, double *elapsedTime) {
+/* Apply the Laplacian filter to an image using threads, dividing work by rows. */
+PPMPixel *apply_filters(PPMPixel *image, unsigned long w, unsigned long h) {
     PPMPixel *result;
     if (w == 0 || h == 0 || w > SIZE_MAX / h ||
         w * h > SIZE_MAX / sizeof(PPMPixel)) {
         fprintf(stderr, "Error: image dimensions are too large\n");
-        *elapsedTime = 0.0;
         return NULL;
     }
     result = (PPMPixel *)calloc((size_t)w * h, sizeof(PPMPixel));
-    struct timeval start, end;
     pthread_t threads[LAPLACIAN_THREADS];
     struct parameter parameters[LAPLACIAN_THREADS];
     int created_threads[LAPLACIAN_THREADS];
@@ -123,18 +113,12 @@ PPMPixel *apply_filters(PPMPixel *image, unsigned long w, unsigned long h, doubl
 
     if (result == NULL) {
         fprintf(stderr, "Error: unable to allocate memory\n");
-        *elapsedTime = 0.0;
         return NULL;
     }
-
-    gettimeofday(&start, NULL);
 
     thread_count = (h == 0) ? 0 :
                    ((h < LAPLACIAN_THREADS) ? (int)h : LAPLACIAN_THREADS);
     if (thread_count == 0) {
-        gettimeofday(&start, NULL);
-        gettimeofday(&end, NULL);
-        *elapsedTime = 0.0;
         return result;
     }
 
@@ -178,10 +162,6 @@ PPMPixel *apply_filters(PPMPixel *image, unsigned long w, unsigned long h, doubl
             }
         }
     }
-
-    gettimeofday(&end, NULL);
-    *elapsedTime = (end.tv_sec - start.tv_sec) +
-                   (end.tv_usec - start.tv_usec) / 1000000.0;
 
     return result;
 }
@@ -261,7 +241,7 @@ PPMPixel *read_image(const char *filename, unsigned long int *width, unsigned lo
 {
     FILE *fp;
     char magic[3];
-    unsigned int component;
+    unsigned long component;
     PPMPixel *img;
     int c;
     unsigned long value;
@@ -362,7 +342,6 @@ invalid_header:
 /* The thread function that manages an image file. 
  Read an image file that is passed as an argument at runtime. 
  Apply the Laplacian filter. 
- Update the value of total_elapsed_time.
  Save the result image in a file called laplaciani.ppm, where i is the image file order in the passed arguments.
  Example: the result image of the file passed third during the input shall be called "laplacian3.ppm".
 
@@ -372,7 +351,6 @@ void *manage_image_file(void *args){
     unsigned long width, height;
     PPMPixel *image;
     PPMPixel *result;
-    double elapsed;
 
     image = read_image(file_args->input_file_name, &width, &height);
     if (image == NULL) {
@@ -382,7 +360,7 @@ void *manage_image_file(void *args){
         return NULL;
     }
 
-    result = apply_filters(image, width, height, &elapsed);
+    result = apply_filters(image, width, height);
     free(image);
 
     if (result != NULL) {
@@ -394,9 +372,6 @@ void *manage_image_file(void *args){
         pthread_mutex_unlock(&error_mutex);
     }
 
-    pthread_mutex_lock(&elapsed_mutex);
-    total_elapsed_time += elapsed;
-    pthread_mutex_unlock(&elapsed_mutex);
     return NULL;
 }
 /*The driver of the program. Check for the correct number of arguments. If wrong print the message: "Usage ./edge_detector filename[s]"
@@ -410,6 +385,8 @@ int main(int argc, char *argv[])
     struct file_name_args *file_args;
     int *started;
     int i;
+    struct timeval start, end;
+    double total_elapsed_time;
 
     if (argc < 2) {
         printf("Usage: ./edge_detector filename[s]\n");
@@ -435,6 +412,7 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    gettimeofday(&start, NULL);
     for (i = 0; i < argc - 1; ++i) {
         file_args[i].input_file_name = argv[i + 1];
         snprintf(file_args[i].output_file_name,
@@ -463,6 +441,9 @@ int main(int argc, char *argv[])
         }
     }
 
+    gettimeofday(&end, NULL);
+    total_elapsed_time = (end.tv_sec - start.tv_sec) +
+                         (end.tv_usec - start.tv_usec) / 1000000.0;
     printf("%.4f s\n", total_elapsed_time);
 
     free(file_args);
