@@ -7,7 +7,7 @@
 #include <ctype.h>
 #include <stdint.h>
 
-#define LAPLACIAN_THREADS 4     //change the number of threads as you run your concurrency experiment
+#define LAPLACIAN_THREADS 8     //change the number of threads as you run your concurrency experiment
 
 /* Laplacian filter is 3 by 3 */
 #define FILTER_WIDTH 3       
@@ -32,6 +32,7 @@ struct parameter {
 struct file_name_args {
     char *input_file_name;      //e.g., file1.ppm
     char output_file_name[32];  //will take the form laplaciani.ppm, e.g., laplacian1.ppm
+    double filter_elapsed_seconds;
 };
 
 
@@ -39,6 +40,27 @@ struct file_name_args {
 static int file_errors = 0;
 static pthread_mutex_t error_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+
+static unsigned long wrap_filter_coordinate(unsigned long coordinate,
+                                            unsigned long filter_index,
+                                            unsigned long filter_size,
+                                            unsigned long image_size)
+{
+    unsigned long center = (filter_size / 2) % image_size;
+    unsigned long offset = filter_index % image_size;
+    unsigned long wrapped = coordinate >= center
+                                ? coordinate - center
+                                : image_size - (center - coordinate);
+
+    if (offset != 0) {
+        unsigned long until_wrap = image_size - offset;
+        wrapped = wrapped >= until_wrap
+                      ? wrapped - until_wrap
+                      : wrapped + offset;
+    }
+
+    return wrapped;
+}
 
 /*This is the thread function. It will compute the new values for the region of image specified in params (start to start+size) using convolution.
     For each pixel in the input image, the filter is conceptually placed on top ofthe image with its origin lying on that pixel.
@@ -61,18 +83,17 @@ void *compute_laplacian_threadfn(void *params)
     unsigned long y, x, ky, kx;
 
     for (y = p->start; y < end_row; ++y) {
-        if (y == 0 || y >= p->h - 1)
-            continue;
-
-        for (x = 1; x < p->w - 1; ++x) {
+        for (x = 0; x < p->w; ++x) {
             int red = 0, green = 0, blue = 0;
 
             for (ky = 0; ky < FILTER_HEIGHT; ++ky) {
                 for (kx = 0; kx < FILTER_WIDTH; ++kx) {
-                    unsigned long iy = y + ky - 1;
-                    unsigned long ix = x + kx - 1;
+                    unsigned long iy = wrap_filter_coordinate(
+                        y, ky, FILTER_HEIGHT, p->h);
+                    unsigned long ix = wrap_filter_coordinate(
+                        x, kx, FILTER_WIDTH, p->w);
                     PPMPixel pixel = p->image[iy * p->w + ix];
-                    int weight = laplacian[kx][ky];
+                    int weight = laplacian[ky][kx];
 
                     red += pixel.r * weight;
                     green += pixel.g * weight;
@@ -97,13 +118,18 @@ void *compute_laplacian_threadfn(void *params)
 }
 
 /* Apply the Laplacian filter to an image using threads, dividing work by rows. */
-PPMPixel *apply_filters(PPMPixel *image, unsigned long w, unsigned long h) {
+PPMPixel *apply_filters(PPMPixel *image, unsigned long w, unsigned long h,
+                        double *elapsed_seconds) {
     PPMPixel *result;
+    struct timeval start, end;
+
+    *elapsed_seconds = 0.0;
     if (w == 0 || h == 0 || w > SIZE_MAX / h ||
         w * h > SIZE_MAX / sizeof(PPMPixel)) {
         fprintf(stderr, "Error: image dimensions are too large\n");
         return NULL;
     }
+    gettimeofday(&start, NULL);
     result = (PPMPixel *)calloc((size_t)w * h, sizeof(PPMPixel));
     pthread_t threads[LAPLACIAN_THREADS];
     struct parameter parameters[LAPLACIAN_THREADS];
@@ -113,12 +139,18 @@ PPMPixel *apply_filters(PPMPixel *image, unsigned long w, unsigned long h) {
 
     if (result == NULL) {
         fprintf(stderr, "Error: unable to allocate memory\n");
+        gettimeofday(&end, NULL);
+        *elapsed_seconds = (end.tv_sec - start.tv_sec) +
+                           (end.tv_usec - start.tv_usec) / 1000000.0;
         return NULL;
     }
 
     thread_count = (h == 0) ? 0 :
                    ((h < LAPLACIAN_THREADS) ? (int)h : LAPLACIAN_THREADS);
     if (thread_count == 0) {
+        gettimeofday(&end, NULL);
+        *elapsed_seconds = (end.tv_sec - start.tv_sec) +
+                           (end.tv_usec - start.tv_usec) / 1000000.0;
         return result;
     }
 
@@ -162,6 +194,10 @@ PPMPixel *apply_filters(PPMPixel *image, unsigned long w, unsigned long h) {
             }
         }
     }
+
+    gettimeofday(&end, NULL);
+    *elapsed_seconds = (end.tv_sec - start.tv_sec) +
+                       (end.tv_usec - start.tv_usec) / 1000000.0;
 
     return result;
 }
@@ -360,7 +396,8 @@ void *manage_image_file(void *args){
         return NULL;
     }
 
-    result = apply_filters(image, width, height);
+    result = apply_filters(image, width, height,
+                           &file_args->filter_elapsed_seconds);
     free(image);
 
     if (result != NULL) {
@@ -415,6 +452,7 @@ int main(int argc, char *argv[])
     gettimeofday(&start, NULL);
     for (i = 0; i < argc - 1; ++i) {
         file_args[i].input_file_name = argv[i + 1];
+        file_args[i].filter_elapsed_seconds = 0.0;
         snprintf(file_args[i].output_file_name,
                  sizeof(file_args[i].output_file_name),
                  "laplacian%d.ppm", i + 1);
